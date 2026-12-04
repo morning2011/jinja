@@ -59,6 +59,7 @@ if t.TYPE_CHECKING:
     import typing_extensions as te
 
     from .bccache import BytecodeCache
+    from .dependencies import DependencyReport
     from .ext import Extension
     from .loaders import BaseLoader
 
@@ -838,6 +839,10 @@ class Environment:
         syntax errors to abort the compilation you can set `ignore_errors`
         to `False` and you will get an exception on syntax errors.
 
+        Use :meth:`dependency_report` to inspect the statically known
+        include/extends/import graph of the same template batch before or
+        after precompilation.
+
         .. versionadded:: 2.4
         """
         from .loaders import ModuleLoader
@@ -931,6 +936,44 @@ class Environment:
             names = [name for name in names if filter_func(name)]
 
         return names
+
+    def dependency_report(
+        self,
+        templates: t.Iterable[str] | None = None,
+        *,
+        extensions: t.Collection[str] | None = None,
+        filter_func: t.Callable[[str], bool] | None = None,
+        follow_transitive: bool = True,
+        ignore_errors: bool = True,
+        check_existence: bool = True,
+    ) -> "DependencyReport":
+        """Build a batch dependency report for templates in this environment.
+
+        This is a convenience wrapper around
+        :func:`jinja2.dependencies.build_dependency_report` (also available
+        as :func:`jinja2.meta.build_dependency_report`).  The report builds
+        the statically known ``include`` / ``extends`` / ``import`` graph,
+        separates deterministic edges from dynamic template names, and
+        enumerates cycles.  See
+        :class:`jinja2.dependencies.DependencyReport` for the returned
+        structure.
+
+        When ``templates`` is ``None`` all templates from the loader are
+        analyzed, matching the batch used by :meth:`compile_templates`.
+
+        .. versionadded:: 3.2
+        """
+        from .dependencies import build_dependency_report
+
+        return build_dependency_report(
+            self,
+            templates,
+            extensions=extensions,
+            filter_func=filter_func,
+            follow_transitive=follow_transitive,
+            ignore_errors=ignore_errors,
+            check_existence=check_existence,
+        )
 
     def handle_exception(self, source: str | None = None) -> "te.NoReturn":
         """Exception handling helper.  This is used internally to either raise

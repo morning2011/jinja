@@ -10,6 +10,17 @@ import typing as t
 from .bccache import BytecodeCache as BytecodeCache
 from .bccache import FileSystemBytecodeCache as FileSystemBytecodeCache
 from .bccache import MemcachedBytecodeCache as MemcachedBytecodeCache
+from .dependencies import analyze_template as analyze_template
+from .dependencies import build_dependency_report as build_dependency_report
+from .dependencies import collect_template_references as collect_template_references
+from .dependencies import DependencyCycle as DependencyCycle
+from .dependencies import DependencyEdge as DependencyEdge
+from .dependencies import DependencyReport as DependencyReport
+from .dependencies import find_template_dependencies as find_template_dependencies
+from .dependencies import SharedDependency as SharedDependency
+from .dependencies import TemplateAnalysis as TemplateAnalysis
+from .dependencies import TemplateDependency as TemplateDependency
+from .dependencies import TemplateReference as TemplateReference
 from .environment import Environment as Environment
 from .environment import Template as Template
 from .exceptions import TemplateAssertionError as TemplateAssertionError

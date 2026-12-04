@@ -5,6 +5,15 @@ Version 3.2.0
 
 Unreleased
 
+-   Add the batch template dependency report API
+    (:func:`jinja2.meta.build_dependency_report`,
+    :meth:`jinja2.Environment.dependency_report` and the
+    :mod:`jinja2.dependencies` module). It builds a reviewable graph of
+    statically known ``include``, ``extends`` and ``import`` relations,
+    separates deterministic edges from dynamic template names, enumerates
+    cycles, and surfaces shared and missing dependencies. The existing
+    :func:`jinja2.meta.find_referenced_templates` interface keeps its
+    semantics.
 -   Drop support for Python 3.7, 3.8, and 3.9.
 -   Update minimum MarkupSafe version to >= 3.0.
 -   Update minimum Babel version to >= 2.17.

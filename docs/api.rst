@@ -917,3 +917,67 @@ returned by the :meth:`Environment.parse` method.
 .. autofunction:: jinja2.meta.find_undeclared_variables
 
 .. autofunction:: jinja2.meta.find_referenced_templates
+
+Batch Dependency Reports
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 3.2
+
+While :func:`find_referenced_templates` inspects a single parsed template
+and yields the names it references, :func:`build_dependency_report`
+analyzes a whole batch of templates (by default every template the
+environment's loader can list, the same batch used by
+:meth:`Environment.compile_templates`) and returns a
+:class:`~jinja2.dependencies.DependencyReport` containing a reviewable
+dependency graph.
+
+The report never treats every reference as a certain edge:
+
+* **deterministic dependencies** use a literal string template name and
+  become unique :class:`~jinja2.dependencies.DependencyEdge` objects with
+  their statement kind and source locations in
+  :attr:`~jinja2.dependencies.DependencyReport.edges` /
+  :attr:`~jinja2.dependencies.DependencyReport.graph`;
+* **dynamic dependencies** use any other expression (a variable, a call,
+  a concatenation, ...) and are reported separately as
+  :class:`~jinja2.dependencies.TemplateReference` records in
+  :attr:`~jinja2.dependencies.DependencyReport.dynamic_references`, never
+  as edges to a guessed target;
+* **cyclic relationships** in the deterministic graph are enumerated in
+  :attr:`~jinja2.dependencies.DependencyReport.cycles`, with the
+  participating edges flagged via
+  :attr:`~jinja2.dependencies.DependencyEdge.in_cycle`;
+* **shared dependencies** (targets referenced by several templates) are
+  collected in
+  :attr:`~jinja2.dependencies.DependencyReport.shared_dependencies`, and
+  literal targets the loader cannot resolve are listed in
+  :attr:`~jinja2.dependencies.DependencyReport.missing`.
+
+The report can be serialized with
+:meth:`~jinja2.dependencies.DependencyReport.to_dict`,
+:meth:`~jinja2.dependencies.DependencyReport.to_json` and
+:meth:`~jinja2.dependencies.DependencyReport.to_dot` (Graphviz).  The same
+function is available as :meth:`Environment.dependency_report` and from
+the :mod:`jinja2.dependencies` module (also importable as
+:mod:`jinja2.dependency`).
+
+.. autofunction:: jinja2.meta.build_dependency_report
+
+.. autofunction:: jinja2.meta.collect_template_references
+
+.. autofunction:: jinja2.meta.analyze_template
+
+.. autoclass:: jinja2.dependencies.DependencyReport
+   :members:
+
+.. autoclass:: jinja2.dependencies.TemplateReference
+   :members:
+
+.. autoclass:: jinja2.dependencies.DependencyEdge
+   :members:
+
+.. autoclass:: jinja2.dependencies.DependencyCycle
+   :members:
+
+.. autoclass:: jinja2.dependencies.SharedDependency
+   :members:

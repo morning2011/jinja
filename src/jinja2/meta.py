@@ -7,6 +7,35 @@ import typing as t
 from . import nodes
 from .compiler import CodeGenerator
 from .compiler import Frame
+from .dependencies import analyze_dependency_report as analyze_dependency_report
+from .dependencies import analyze_template as analyze_template
+from .dependencies import analyze_template_references as analyze_template_references
+from .dependencies import batch_dependency_report as batch_dependency_report
+from .dependencies import build_dependency_graph as build_dependency_graph
+from .dependencies import build_dependency_report as build_dependency_report
+from .dependencies import collect_template_references as collect_template_references
+from .dependencies import dependency_report as dependency_report
+from .dependencies import DependencyAnalysisError as DependencyAnalysisError
+from .dependencies import DependencyCycle as DependencyCycle
+from .dependencies import DependencyEdge as DependencyEdge
+from .dependencies import DependencyGraph as DependencyGraph
+from .dependencies import DependencyReport as DependencyReport
+from .dependencies import DETERMINISTIC as DETERMINISTIC
+from .dependencies import DYNAMIC as DYNAMIC
+from .dependencies import enumerate_cycles as enumerate_cycles
+from .dependencies import EXTENDS as EXTENDS
+from .dependencies import find_template_dependencies as find_template_dependencies
+from .dependencies import FROM_IMPORT as FROM_IMPORT
+from .dependencies import generate_dependency_report as generate_dependency_report
+from .dependencies import get_template_dependencies as get_template_dependencies
+from .dependencies import IMPORT as IMPORT
+from .dependencies import INCLUDE as INCLUDE
+from .dependencies import iter_template_references as iter_template_references
+from .dependencies import report_dependencies as report_dependencies
+from .dependencies import SharedDependency as SharedDependency
+from .dependencies import TemplateAnalysis as TemplateAnalysis
+from .dependencies import TemplateDependency as TemplateDependency
+from .dependencies import TemplateReference as TemplateReference
 
 if t.TYPE_CHECKING:
     from .environment import Environment
@@ -73,40 +102,12 @@ def find_referenced_templates(ast: nodes.Template) -> t.Iterator[str | None]:
 
     This function is useful for dependency tracking.  For example if you want
     to rebuild parts of the website after a layout template has changed.
+
+    The structured counterpart of this iterator is
+    :func:`collect_template_references`, which additionally reports the
+    statement kind, source location and dynamic-name expression.  The
+    iterator here is a compatibility view over that collector and keeps the
+    original ``str | None`` yield semantics.
     """
-    template_name: t.Any
-
-    for node in ast.find_all(_ref_types):
-        template: nodes.Expr = node.template  # type: ignore
-
-        if not isinstance(template, nodes.Const):
-            # a tuple with some non consts in there
-            if isinstance(template, (nodes.Tuple, nodes.List)):
-                for template_name in template.items:
-                    # something const, only yield the strings and ignore
-                    # non-string consts that really just make no sense
-                    if isinstance(template_name, nodes.Const):
-                        if isinstance(template_name.value, str):
-                            yield template_name.value
-                    # something dynamic in there
-                    else:
-                        yield None
-            # something dynamic we don't know about here
-            else:
-                yield None
-            continue
-        # constant is a basestring, direct template name
-        if isinstance(template.value, str):
-            yield template.value
-        # a tuple or list (latter *should* not happen) made of consts,
-        # yield the consts that are strings.  We could warn here for
-        # non string values
-        elif isinstance(node, nodes.Include) and isinstance(
-            template.value, (tuple, list)
-        ):
-            for template_name in template.value:
-                if isinstance(template_name, str):
-                    yield template_name
-        # something else we don't care about, we could warn here
-        else:
-            yield None
+    for reference in iter_template_references(ast):
+        yield reference.target
