@@ -70,7 +70,10 @@ class Parser:
             for tag in extension.tags:
                 self.extensions[tag] = extension.parse
         self._last_identifier = 0
-        self._tag_stack: list[str] = []
+        # Each entry is ``(tag name, line number)`` for an opening block
+        # tag, so error messages can point at the unclosed block itself
+        # rather than only naming it.
+        self._tag_stack: list[tuple[str, int]] = []
         self._end_token_stack: list[tuple[str, ...]] = []
 
     def fail(
@@ -120,9 +123,10 @@ class Parser:
                 )
 
         if self._tag_stack:
+            tag_name, tag_lineno = self._tag_stack[-1]
             message.append(
-                "The innermost block that needs to be closed is"
-                f" {self._tag_stack[-1]!r}."
+                f"The innermost block that needs to be closed is {tag_name!r}"
+                f" on line {tag_lineno}."
             )
 
         self.fail(" ".join(message), lineno)
@@ -165,7 +169,7 @@ class Parser:
         token = self.stream.current
         if token.type != "name":
             self.fail("tag name expected", token.lineno)
-        self._tag_stack.append(token.value)
+        self._tag_stack.append((token.value, token.lineno))
         pop_tag = True
         try:
             if token.value in _statement_keywords:

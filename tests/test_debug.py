@@ -56,7 +56,7 @@ ZeroDivisionError: (int(eger)? )?division (or modulo )?by zero
     \\{% endif %\\}.*?
 (jinja2\\.exceptions\\.)?TemplateSyntaxError: Encountered unknown tag 'endif'. Jinja \
 was looking for the following tags: 'endfor' or 'else'. The innermost block that needs \
-to be closed is 'for'.
+to be closed is 'for' on line 2.
     """,
         )
 

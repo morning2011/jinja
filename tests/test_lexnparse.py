@@ -5,6 +5,7 @@ from jinja2 import nodes
 from jinja2 import Template
 from jinja2 import TemplateSyntaxError
 from jinja2 import UndefinedError
+from jinja2.ext import Extension
 from jinja2.lexer import Token
 from jinja2.lexer import TOKEN_BLOCK_BEGIN
 from jinja2.lexer import TOKEN_BLOCK_END
@@ -181,6 +182,23 @@ class TestLexer:
                 break
 
 
+class PairedTagExtension(Extension):
+    """Custom extension providing a tag with a matching end tag, to
+    exercise parser diagnostics for user-defined paired blocks."""
+
+    tags = {"paired"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endpaired",), drop_needle=True)
+        return nodes.CallBlock(
+            self.call_method("_render"), [], [], body, lineno=lineno
+        )
+
+    def _render(self, caller):
+        return caller()
+
+
 class TestParser:
     def test_php_syntax(self, env):
         env = Environment("<?", "?>", "<?=", "?>", "<!--", "-->")
@@ -286,25 +304,25 @@ and bar comment #}
             "{% for item in seq %}...{% endif %}",
             "Encountered unknown tag 'endif'. Jinja was looking "
             "for the following tags: 'endfor' or 'else'. The "
-            "innermost block that needs to be closed is 'for'.",
+            "innermost block that needs to be closed is 'for' on line 1.",
         )
         assert_error(
             "{% if foo %}{% for item in seq %}...{% endfor %}{% endfor %}",
             "Encountered unknown tag 'endfor'. Jinja was looking for "
             "the following tags: 'elif' or 'else' or 'endif'. The "
-            "innermost block that needs to be closed is 'if'.",
+            "innermost block that needs to be closed is 'if' on line 1.",
         )
         assert_error(
             "{% if foo %}",
             "Unexpected end of template. Jinja was looking for the "
             "following tags: 'elif' or 'else' or 'endif'. The "
-            "innermost block that needs to be closed is 'if'.",
+            "innermost block that needs to be closed is 'if' on line 1.",
         )
         assert_error(
             "{% for item in seq %}",
             "Unexpected end of template. Jinja was looking for the "
             "following tags: 'endfor' or 'else'. The innermost block "
-            "that needs to be closed is 'for'.",
+            "that needs to be closed is 'for' on line 1.",
         )
         assert_error(
             "{% block foo-bar-baz %}",
@@ -312,6 +330,97 @@ and bar comment #}
             "and may not contain hyphens, use an underscore instead.",
         )
         assert_error("{% unknown_tag %}", "Encountered unknown tag 'unknown_tag'.")
+
+    def test_unclosed_block_points_to_opening_line(self, env):
+        # The exception line points at where parsing stopped, while the
+        # message names the opening tag and the line it actually started on.
+        source = "\n{% if foo %}\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            Template(source)
+        assert exc_info.value.lineno == 2
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'if' on line 2."
+        )
+
+    def test_custom_paired_tag_eof_reports_innermost(self, env):
+        env = Environment(extensions=[PairedTagExtension])
+
+        # Same-name nesting: the innermost opening tag (line 2) is the
+        # one that has not been closed.
+        source = "{% paired %}\n{% paired %}\n{% endpaired %}\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            env.parse(source)
+        assert exc_info.value.message.startswith("Unexpected end of template.")
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'paired' on line 1."
+        )
+
+        # A single unclosed custom tag at EOF reports its own opening line.
+        source = "data\n{% paired %}\nbody\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            env.parse(source)
+        assert exc_info.value.lineno == 2
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'paired' on line 2."
+        )
+
+    def test_custom_paired_tag_mixed_with_control_structure(self, env):
+        env = Environment(extensions=[PairedTagExtension])
+
+        # An if inside a custom paired block, closed with the wrong tag.
+        # The innermost block is the if on line 2.
+        source = "{% paired %}\n{% if foo %}\n{% endpaired %}\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            env.parse(source)
+        assert "Encountered unknown tag 'endpaired'" in exc_info.value.message
+        assert "currently looking for 'elif' or 'else' or 'endif'" in (
+            exc_info.value.message
+        )
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'if' on line 2."
+        )
+
+        # A control structure closed with the wrong tag inside a custom
+        # block: the innermost block is the custom tag on line 3.
+        source = "{% if foo %}\nbar\n{% paired %}\n{% endif %}\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            env.parse(source)
+        assert "Encountered unknown tag 'endif'" in exc_info.value.message
+        assert "currently looking for 'endpaired'" in exc_info.value.message
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'paired' on line 3."
+        )
+
+    def test_nested_same_name_unknown_end_tag(self, env):
+        env = Environment(extensions=[PairedTagExtension])
+
+        # An unknown end tag while two same-name blocks are open names
+        # the innermost block and its opening line.
+        source = "{% paired %}\n{% paired %}\n{% endother %}\n"
+        with pytest.raises(TemplateSyntaxError) as exc_info:
+            env.parse(source)
+        assert exc_info.value.lineno == 3
+        assert "Encountered unknown tag 'endother'" in exc_info.value.message
+        assert exc_info.value.message.endswith(
+            "The innermost block that needs to be closed is 'paired' on line 2."
+        )
+
+    def test_eof_and_unknown_tag_share_diagnostic_semantics(self, env):
+        # Whether parsing stops at EOF or at an unknown tag, the
+        # innermost-block clause has the same wording and line reference.
+        eof_source = "{% if foo %}\n{% for x in y %}\n"
+        with pytest.raises(TemplateSyntaxError) as eof_exc:
+            Template(eof_source)
+        assert eof_exc.value.message.endswith(
+            "The innermost block that needs to be closed is 'for' on line 2."
+        )
+
+        unknown_source = "{% if foo %}\n{% for x in y %}\n{% endif %}\n"
+        with pytest.raises(TemplateSyntaxError) as unknown_exc:
+            Template(unknown_source)
+        assert unknown_exc.value.message.endswith(
+            "The innermost block that needs to be closed is 'for' on line 2."
+        )
 
 
 class TestSyntax:

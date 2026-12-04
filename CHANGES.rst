@@ -13,6 +13,10 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Syntax errors for an unclosed block now report the line where the
+    innermost opening tag starts, including for nested and extension
+    provided tags, with the same diagnostic at end of template as for an
+    unknown tag.
 
 
 Version 3.1.6
