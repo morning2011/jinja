@@ -42,6 +42,8 @@ from .exceptions import UndefinedError
 from .lexer import get_lexer
 from .lexer import Lexer
 from .lexer import TokenStream
+from .loaders import _diagnostic_scope
+from .loaders import _resolve_diagnostics
 from .nodes import EvalContext
 from .parser import Parser
 from .runtime import Context
@@ -61,6 +63,7 @@ if t.TYPE_CHECKING:
     from .bccache import BytecodeCache
     from .ext import Extension
     from .loaders import BaseLoader
+    from .loaders import LoadDiagnostics
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
 
@@ -954,10 +957,15 @@ class Environment:
 
     @internalcode
     def _load_template(
-        self, name: str, globals: t.MutableMapping[str, t.Any] | None
+        self,
+        name: str,
+        globals: t.MutableMapping[str, t.Any] | None,
+        diagnostics: "LoadDiagnostics | None" = None,
+        trace: "LoadDiagnostics | None" = None,
     ) -> "Template":
         if self.loader is None:
             raise TypeError("no loader for this environment specified")
+        diag = _resolve_diagnostics(diagnostics, trace)
         cache_key = (weakref.ref(self.loader), name)
         if self.cache is not None:
             template = self.cache.get(cache_key)
@@ -969,9 +977,26 @@ class Environment:
                 if globals:
                     template.globals.update(globals)
 
+                if diag is not None:
+                    diag.mark_cached(self.loader, name, template)
+
                 return template
 
-        template = self.loader.load(self, name, self.make_globals(globals))
+        if diag is None:
+            template = self.loader.load(self, name, self.make_globals(globals))
+        else:
+            if diag.template is None:
+                diag.template = name
+            try:
+                # The recorder is activated in a context variable so the
+                # loader's existing ``load``/``get_source`` signatures and
+                # third-party loader overrides remain compatible.
+                with _diagnostic_scope(diag, bump_depth=False):
+                    template = self.loader.load(self, name, self.make_globals(globals))
+            except TemplateNotFound as e:
+                diag.record_terminal_error(e)
+                raise
+            diag.mark_loaded(self.loader, name, template)
 
         if self.cache is not None:
             self.cache[cache_key] = template
@@ -983,6 +1008,8 @@ class Environment:
         name: t.Union[str, "Template"],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        diagnostics: "LoadDiagnostics | None" = None,
+        trace: "LoadDiagnostics | None" = None,
     ) -> "Template":
         """Load a template by name with :attr:`loader` and return a
         :class:`Template`. If the template does not exist a
@@ -998,6 +1025,13 @@ class Environment:
             these extra variables available for all renders of this
             template. If the template has already been loaded and
             cached, its globals are updated with any new items.
+        :param diagnostics: Optional :class:`~jinja2.loaders.LoadDiagnostics`
+            recorder that receives the ordered loader attempts and the
+            final source for this load. When omitted, loading behaves
+            exactly as before. The ``trace`` keyword is an alias.
+
+        .. versionchanged:: 3.2
+            Added the optional ``diagnostics``/``trace`` parameters.
 
         .. versionchanged:: 3.0
             If a template is loaded from cache, ``globals`` will update
@@ -1012,7 +1046,31 @@ class Environment:
         if parent is not None:
             name = self.join_path(name, parent)
 
-        return self._load_template(name, globals)
+        return self._load_template(name, globals, diagnostics, trace)
+
+    def get_template_with_diagnostics(
+        self,
+        name: t.Union[str, "Template"],
+        parent: str | None = None,
+        globals: t.MutableMapping[str, t.Any] | None = None,
+    ) -> "LoadDiagnostics":
+        """Load a template like :meth:`get_template` and return a
+        :class:`~jinja2.loaders.LoadDiagnostics` report.
+
+        The loaded :class:`Template` is available as
+        ``diagnostics.loaded_template``. If the template cannot be found
+        the original :exc:`TemplateNotFound` is raised; pass a recorder
+        to :meth:`get_template` directly (or use
+        :func:`jinja2.loaders.diagnose_load`) to inspect the attempts on
+        failure as well.
+
+        .. versionadded:: 3.2
+        """
+        from .loaders import LoadDiagnostics
+
+        diagnostics = LoadDiagnostics()
+        self.get_template(name, parent, globals, diagnostics=diagnostics)
+        return diagnostics
 
     @internalcode
     def select_template(
@@ -1020,6 +1078,8 @@ class Environment:
         names: t.Iterable[t.Union[str, "Template"]],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        diagnostics: "LoadDiagnostics | None" = None,
+        trace: "LoadDiagnostics | None" = None,
     ) -> "Template":
         """Like :meth:`get_template`, but tries loading multiple names.
         If none of the names can be loaded a :exc:`TemplatesNotFound`
@@ -1033,6 +1093,13 @@ class Environment:
             these extra variables available for all renders of this
             template. If the template has already been loaded and
             cached, its globals are updated with any new items.
+        :param diagnostics: Optional
+            :class:`~jinja2.loaders.LoadDiagnostics` recorder receiving
+            the ordered attempts across all candidate names. The
+            ``trace`` keyword is an alias.
+
+        .. versionchanged:: 3.2
+            Added the optional ``diagnostics``/``trace`` parameters.
 
         .. versionchanged:: 3.0
             If a template is loaded from cache, ``globals`` will update
@@ -1057,16 +1124,21 @@ class Environment:
                 message="Tried to select from an empty list of templates."
             )
 
+        diag = diagnostics if diagnostics is not None else trace
+
         for name in names:
             if isinstance(name, Template):
                 return name
             if parent is not None:
                 name = self.join_path(name, parent)
             try:
-                return self._load_template(name, globals)
+                return self._load_template(name, globals, diag)
             except (TemplateNotFound, UndefinedError):
                 pass
-        raise TemplatesNotFound(names)  # type: ignore
+        error = TemplatesNotFound(names)  # type: ignore
+        if diag is not None:
+            diag.record_terminal_error(error)
+        raise error
 
     @internalcode
     def get_or_select_template(
@@ -1074,17 +1146,26 @@ class Environment:
         template_name_or_list: t.Union[str, "Template", list[t.Union[str, "Template"]]],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        diagnostics: "LoadDiagnostics | None" = None,
+        trace: "LoadDiagnostics | None" = None,
     ) -> "Template":
         """Use :meth:`select_template` if an iterable of template names
         is given, or :meth:`get_template` if one name is given.
 
+        The optional ``diagnostics``/``trace`` recorder is forwarded to
+        the selected lookup method.
+
         .. versionadded:: 2.3
         """
         if isinstance(template_name_or_list, (str, Undefined)):
-            return self.get_template(template_name_or_list, parent, globals)
+            return self.get_template(
+                template_name_or_list, parent, globals, diagnostics, trace
+            )
         elif isinstance(template_name_or_list, Template):
             return template_name_or_list
-        return self.select_template(template_name_or_list, parent, globals)
+        return self.select_template(
+            template_name_or_list, parent, globals, diagnostics, trace
+        )
 
     def from_string(
         self,

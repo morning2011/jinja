@@ -2,6 +2,9 @@
 sources.
 """
 
+from __future__ import annotations
+
+import contextvars
 import importlib.util
 import os
 import posixpath
@@ -10,6 +13,8 @@ import typing as t
 import weakref
 import zipimport
 from collections import abc
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha1
 from importlib import import_module
 from types import ModuleType
@@ -37,6 +42,420 @@ def split_template_path(template: str) -> list[str]:
         elif piece and piece != ".":
             pieces.append(piece)
     return pieces
+
+
+# ---------------------------------------------------------------------------
+# Optional loading diagnostics
+# ---------------------------------------------------------------------------
+
+#: The diagnostics recorder active in the current context.  Using a
+#: context variable lets nested composite loaders (for example a
+#: :class:`PrefixLoader` inside a :class:`ChoiceLoader`) share one ordered
+#: report without changing the signature of the historical
+#: ``get_source(environment, template)`` / ``load(...)`` contract.
+_diagnostics_var: ContextVar[LoadDiagnostics | None] = ContextVar(
+    "jinja2_loader_diagnostics", default=None
+)
+
+#: Nesting depth of instrumented composite lookups.  A plain leaf loader's
+#: :meth:`BaseLoader.load` only records a root attempt when this is ``0``,
+#: so a leaf invoked by a composite does not get a duplicate record while
+#: the composite still records its own child attempt.
+_diagnostics_depth_var: ContextVar[int] = ContextVar(
+    "jinja2_loader_diagnostics_depth", default=0
+)
+
+
+class LoadAttempt:
+    """One ordered attempt to resolve a template through a loader.
+
+    A record is created for every loader a composite loader consults, in
+    the order the consultation happens.  When a :class:`PrefixLoader`
+    rewrites a logical name such as ``"app/index.html"`` into the local
+    name ``"index.html"`` for its child loader, :attr:`name` holds the
+    rewritten lookup name while :attr:`requested_name` keeps the name the
+    enclosing loader used.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(
+        self,
+        loader: BaseLoader,
+        name: str,
+        *,
+        index: int = 0,
+        depth: int = 0,
+        requested_name: str | None = None,
+    ) -> None:
+        #: The loader that was consulted.
+        self.loader: BaseLoader = loader
+        #: The template name passed to ``loader`` (prefix rewritten).
+        self.name: str = name
+        #: Position of this attempt in :attr:`LoadDiagnostics.attempts`.
+        self.index: int = index
+        #: Composite nesting depth (``0`` for a top-level composite child).
+        self.depth: int = depth
+        #: The name requested by the enclosing composite before any
+        #: rewriting, or ``None`` when there was no rewriting.
+        self.requested_name: str | None = requested_name
+        #: Whether the loader returned a template source.
+        self.found: bool = False
+        #: Source text returned by the loader, when available.
+        self.source: str | None = None
+        #: Filename returned by the loader, when available.
+        self.filename: str | None = None
+        #: Reload check callable returned by the loader, when available.
+        self.uptodate: t.Callable[[], bool] | None = None
+        #: The :class:`TemplateNotFound` raised by the loader on a miss.
+        self.error: TemplateNotFound | None = None
+
+    @property
+    def status(self) -> str:
+        """``"found"`` when the loader supplied a source, else ``"not_found"``."""
+        return "found" if self.found else "not_found"
+
+    @property
+    def outcome(self) -> str:
+        """Alias for :attr:`status`."""
+        return self.status
+
+    @property
+    def success(self) -> bool:
+        """Alias for :attr:`found`."""
+        return self.found
+
+    @property
+    def ok(self) -> bool:
+        """Alias for :attr:`found`."""
+        return self.found
+
+    @property
+    def hit(self) -> bool:
+        """Alias for :attr:`found`."""
+        return self.found
+
+    @property
+    def template(self) -> str:
+        """Alias for :attr:`name`."""
+        return self.name
+
+    @property
+    def original_name(self) -> str | None:
+        """Alias for :attr:`requested_name`."""
+        return self.requested_name
+
+    @property
+    def loader_name(self) -> str:
+        """The class name of :attr:`loader`."""
+        return type(self.loader).__name__
+
+    @property
+    def exception(self) -> TemplateNotFound | None:
+        """Alias for :attr:`error`."""
+        return self.error
+
+    def __repr__(self) -> str:
+        outcome = "found" if self.found else "not_found"
+        return (
+            f"<LoadAttempt #{self.index} {type(self.loader).__name__}"
+            f" {self.name!r} {outcome}>"
+        )
+
+
+class LoadDiagnostics:
+    """Ordered diagnostics for a single template load.
+
+    Create an instance and pass it as ``diagnostics=`` to
+    :meth:`Environment.get_template`, :meth:`Environment.select_template`,
+    :meth:`ChoiceLoader.get_source`, :meth:`ChoiceLoader.load`,
+    :meth:`PrefixLoader.get_source` or :meth:`PrefixLoader.load`, or use
+    :func:`diagnose_load` as a context manager::
+
+        diagnostics = LoadDiagnostics()
+        try:
+            template = env.get_template("index.html", diagnostics=diagnostics)
+        except TemplateNotFound:
+            pass
+
+        for attempt in diagnostics.attempts:
+            ...
+        diagnostics.found
+        diagnostics.loader
+        diagnostics.source
+
+    Diagnostics are opt-in.  When no recorder is supplied the loaders take
+    their original code paths and return exactly the same results and
+    raise exactly the same exceptions as without the feature.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(self, template: str | None = None) -> None:
+        #: The original top-level template name.
+        self.template: str | None = template
+        #: The ordered lookup attempts, in chronological order.
+        self.attempts: list[LoadAttempt] = []
+        #: Whether the load ultimately resolved a template.
+        self.found: bool = False
+        #: Whether the result was served from the environment cache.
+        self.cached: bool = False
+        #: The concrete loader that supplied the final source.
+        self.loader: BaseLoader | None = None
+        #: The name used with :attr:`loader` (prefix rewritten if any).
+        self.name: str | None = None
+        #: The final template source text (source-lookup path only).
+        self.source: str | None = None
+        #: The final source filename.
+        self.filename: str | None = None
+        #: The final reload-check callable.
+        self.uptodate: t.Callable[[], bool] | None = None
+        #: The terminal :class:`TemplateNotFound` when the load failed.
+        self.error: TemplateNotFound | None = None
+        #: The loaded :class:`Template` on the ``load`` path, if any.
+        self.loaded_template: Template | None = None
+        self._winner_depth = -1
+        self._token: contextvars.Token[LoadDiagnostics | None] | None = None
+
+    # -- context manager support -----------------------------------------
+
+    def __enter__(self) -> LoadDiagnostics:
+        self._token = _diagnostics_var.set(self)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: t.Any,
+    ) -> None:
+        if self._token is not None:
+            _diagnostics_var.reset(self._token)
+            self._token = None
+
+    # -- recording helpers used by the loaders ---------------------------
+
+    def add_attempt(
+        self,
+        loader: BaseLoader,
+        name: str,
+        *,
+        depth: int = 0,
+        requested_name: str | None = None,
+    ) -> LoadAttempt:
+        """Append a new pending attempt and return it."""
+        attempt = LoadAttempt(
+            loader,
+            name,
+            index=len(self.attempts),
+            depth=depth,
+            requested_name=requested_name,
+        )
+        self.attempts.append(attempt)
+        return attempt
+
+    def record_found(
+        self,
+        attempt: LoadAttempt,
+        result: tuple[str, str | None, t.Callable[[], bool] | None] | Template,
+    ) -> None:
+        """Record a successful lookup.
+
+        ``result`` is either the ``(source, filename, uptodate)`` tuple
+        returned by :meth:`BaseLoader.get_source` or a
+        :class:`~jinja2.environment.Template` returned by
+        :meth:`BaseLoader.load`.
+        """
+        attempt.found = True
+
+        if isinstance(result, tuple):
+            source, filename, uptodate = result
+            attempt.source = source
+            attempt.filename = filename
+            attempt.uptodate = uptodate
+            template = None
+        else:
+            template = result
+            attempt.filename = template.filename
+            source = None
+            filename = template.filename
+            uptodate = getattr(template, "_uptodate", None)
+
+        if template is not None:
+            self.loaded_template = template
+
+        # The deepest successful attempt is the concrete source provider
+        # (for example the leaf loader behind a PrefixLoader inside a
+        # ChoiceLoader); shallower composite attempts only wrap it.
+        if not self.found or attempt.depth >= self._winner_depth:
+            self.found = True
+            self.loader = attempt.loader
+            self.name = attempt.name
+            self.source = source
+            self.filename = filename
+            self.uptodate = uptodate
+            self._winner_depth = attempt.depth
+
+    def record_missing(self, attempt: LoadAttempt, error: TemplateNotFound) -> None:
+        """Record a failed lookup."""
+        attempt.found = False
+        attempt.error = error
+
+    def record_terminal_error(self, error: TemplateNotFound) -> None:
+        """Record the exception that terminates the whole load."""
+        self.error = error
+
+    def mark_cached(self, loader: BaseLoader, name: str, template: Template) -> None:
+        """Record a template served from the environment cache."""
+        self.cached = True
+        self.found = True
+        self.loader = loader
+        self.name = name
+        self.filename = template.filename
+        self.loaded_template = template
+
+    def mark_loaded(
+        self, loader: BaseLoader, name: str, template: Template
+    ) -> Template:
+        """Finalize a top-level ``load`` call that no instrumented
+        composite recorded itself (for example a third-party loader)."""
+        self.loaded_template = template
+        if not self.found:
+            self.found = True
+            self.loader = loader
+            self.name = name
+            self.filename = template.filename
+        return template
+
+    @property
+    def records(self) -> list[LoadAttempt]:
+        """Alias for :attr:`attempts`."""
+        return self.attempts
+
+    @property
+    def source_info(
+        self,
+    ) -> tuple[str | None, str | None, t.Callable[[], bool] | None] | None:
+        """The final ``(source, filename, uptodate)`` tuple, if known."""
+        if not self.found:
+            return None
+        return (self.source, self.filename, self.uptodate)
+
+    def summary(self) -> str:
+        """Return a human-readable, ordered description of the attempts."""
+        state = "found" if self.found else "no source"
+        lines = [
+            f"Template load diagnostics for {self.template!r}: "
+            f"{len(self.attempts)} attempt(s), {state}"
+        ]
+        for attempt in self.attempts:
+            if attempt.found:
+                location = attempt.filename or "<source>"
+                lines.append(
+                    f"  #{attempt.index} {attempt.loader_name}"
+                    f"({attempt.name!r}) -> found at {location}"
+                )
+            else:
+                lines.append(
+                    f"  #{attempt.index} {attempt.loader_name}"
+                    f"({attempt.name!r}) -> not found"
+                )
+        return "\n".join(lines)
+
+    def __bool__(self) -> bool:
+        return self.found
+
+    def __repr__(self) -> str:
+        return (
+            f"<LoadDiagnostics template={self.template!r}"
+            f" attempts={len(self.attempts)} found={self.found}>"
+        )
+
+
+# Common alternative names for the diagnostics report and attempt record.
+LoaderDiagnostics = LoadDiagnostics
+LoadTrace = LoadDiagnostics
+LoaderTrace = LoadDiagnostics
+TemplateLoadDiagnostics = LoadDiagnostics
+Diagnostics = LoadDiagnostics
+
+LoaderAttempt = LoadAttempt
+LoadAttemptRecord = LoadAttempt
+AttemptRecord = LoadAttempt
+Attempt = LoadAttempt
+
+
+@contextmanager
+def diagnose_load(
+    template: str | None = None,
+) -> t.Iterator[LoadDiagnostics]:
+    """Collect :class:`LoadDiagnostics` for the loader calls inside the
+    ``with`` block.
+
+    .. code-block:: python
+
+        with diagnose_load("index.html") as diagnostics:
+            try:
+                template = env.get_template("index.html")
+            except TemplateNotFound:
+                pass
+
+        print(diagnostics.summary())
+
+    The same recorder is shared by nested composite loaders.  Exceptions
+    are not swallowed; the original :class:`TemplateNotFound` propagates
+    unchanged.
+
+    .. versionadded:: 3.2
+    """
+    diagnostics = LoadDiagnostics(template)
+    with diagnostics:
+        yield diagnostics
+
+
+#: Alias for :func:`diagnose_load`.
+load_diagnostics = diagnose_load
+
+
+def _resolve_diagnostics(
+    diagnostics: LoadDiagnostics | None,
+    trace: LoadDiagnostics | None = None,
+) -> LoadDiagnostics | None:
+    """Return an explicitly passed recorder, a ``trace=`` alias, or the
+    recorder active in the current context."""
+    if diagnostics is not None:
+        return diagnostics
+    if trace is not None:
+        return trace
+    return _diagnostics_var.get()
+
+
+@contextmanager
+def _diagnostic_scope(
+    diagnostics: LoadDiagnostics | None,
+    *,
+    bump_depth: bool = True,
+) -> t.Iterator[LoadDiagnostics | None]:
+    """Activate ``diagnostics`` for the duration of a loader lookup.
+
+    When ``bump_depth`` is true the nested composite depth counter is
+    incremented so root leaf recording in :meth:`BaseLoader.load` is
+    suppressed for loader calls made by a composite loop.
+    """
+    if diagnostics is None:
+        yield None
+        return
+
+    token = _diagnostics_var.set(diagnostics)
+    depth_token: contextvars.Token[int] | None = None
+    if bump_depth:
+        depth_token = _diagnostics_depth_var.set(_diagnostics_depth_var.get() + 1)
+    try:
+        yield diagnostics
+    finally:
+        if depth_token is not None:
+            _diagnostics_depth_var.reset(depth_token)
+        _diagnostics_var.reset(token)
 
 
 class BaseLoader:
@@ -73,7 +492,7 @@ class BaseLoader:
     has_source_access = True
 
     def get_source(
-        self, environment: "Environment", template: str
+        self, environment: Environment, template: str
     ) -> tuple[str, str | None, t.Callable[[], bool] | None]:
         """Get the template source, filename and reload helper for a template.
         It's passed the environment and template name and has to return a
@@ -107,23 +526,47 @@ class BaseLoader:
     @internalcode
     def load(
         self,
-        environment: "Environment",
+        environment: Environment,
         name: str,
         globals: t.MutableMapping[str, t.Any] | None = None,
-    ) -> "Template":
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
+    ) -> Template:
         """Loads a template.  This method looks up the template in the cache
         or loads one by calling :meth:`get_source`.  Subclasses should not
         override this method as loaders working on collections of other
         loaders (such as :class:`PrefixLoader` or :class:`ChoiceLoader`)
         will not call this method but `get_source` directly.
+
+        The optional ``diagnostics`` (or ``trace``) recorder is populated
+        with the root lookup attempt when this loader is the top-level
+        loader.  When called by an instrumented composite loader the
+        composite records the attempt itself, so no duplicate record is
+        created.
         """
         code = None
         if globals is None:
             globals = {}
 
+        diag = _resolve_diagnostics(diagnostics, trace)
+        record_root = diag is not None and _diagnostics_depth_var.get() == 0
+        root_attempt = (
+            diag.add_attempt(self, name) if record_root and diag is not None else None
+        )
+
         # first we try to get the source for this template together
         # with the filename and the uptodate function.
-        source, filename, uptodate = self.get_source(environment, name)
+        try:
+            source, filename, uptodate = self.get_source(environment, name)
+        except TemplateNotFound as e:
+            if root_attempt is not None and diag is not None:
+                diag.record_missing(root_attempt, e)
+                if diag.error is None:
+                    diag.record_terminal_error(e)
+            raise
+
+        if root_attempt is not None and diag is not None:
+            diag.record_found(root_attempt, (source, filename, uptodate))
 
         # try to load the code from the bytecode cache if there is a
         # bytecode cache configured.
@@ -147,6 +590,75 @@ class BaseLoader:
         return environment.template_class.from_code(
             environment, code, globals, uptodate
         )
+
+    def get_source_with_diagnostics(
+        self, environment: Environment, template: str
+    ) -> LoadDiagnostics:
+        """Resolve ``template`` with :meth:`get_source` and return a
+        :class:`LoadDiagnostics` report containing the ordered attempts
+        and the final source.
+
+        This works for any loader.  Composite loaders such as
+        :class:`ChoiceLoader` and :class:`PrefixLoader` contribute their
+        detailed per-loader attempts; a plain leaf loader gets a single
+        root attempt.  If the template cannot be found the original
+        :class:`TemplateNotFound` is raised; the report is available by
+        passing a recorder explicitly instead of using this wrapper.
+        """
+        diagnostics = LoadDiagnostics(template)
+        with diagnostics:
+            try:
+                result = self.get_source(environment, template)
+            except TemplateNotFound as e:
+                if not diagnostics.attempts:
+                    attempt = diagnostics.add_attempt(self, template)
+                    diagnostics.record_missing(attempt, e)
+                diagnostics.record_terminal_error(e)
+                raise
+
+        if not diagnostics.attempts:
+            attempt = diagnostics.add_attempt(self, template)
+            diagnostics.record_found(attempt, result)
+
+        diagnostics.template = template
+        diagnostics.found = True
+        diagnostics.source, diagnostics.filename, diagnostics.uptodate = result
+        return diagnostics
+
+    #: Alias for :meth:`get_source_with_diagnostics`.
+    diagnose = get_source_with_diagnostics
+
+    def load_with_diagnostics(
+        self,
+        environment: Environment,
+        name: str,
+        globals: t.MutableMapping[str, t.Any] | None = None,
+    ) -> LoadDiagnostics:
+        """Load a template through :meth:`load` and return a
+        :class:`LoadDiagnostics` report.
+
+        The loaded :class:`~jinja2.environment.Template` is available as
+        ``diagnostics.loaded_template``.  If loading fails the original
+        :class:`TemplateNotFound` propagates; pass a recorder to
+        :meth:`load` or use :func:`diagnose_load` to inspect the attempts
+        on failure as well.
+        """
+        diagnostics = LoadDiagnostics(name)
+        with diagnostics:
+            try:
+                template = self.load(environment, name, globals)
+            except TemplateNotFound as e:
+                if not diagnostics.attempts:
+                    attempt = diagnostics.add_attempt(self, name)
+                    diagnostics.record_missing(attempt, e)
+                diagnostics.record_terminal_error(e)
+                raise
+
+        diagnostics.mark_loaded(self, name, template)
+        return diagnostics
+
+    #: Alias for :meth:`load_with_diagnostics`.
+    get_load_diagnostics = load_with_diagnostics
 
 
 class FileSystemLoader(BaseLoader):
@@ -178,9 +690,7 @@ class FileSystemLoader(BaseLoader):
 
     def __init__(
         self,
-        searchpath: t.Union[
-            str, "os.PathLike[str]", t.Sequence[t.Union[str, "os.PathLike[str]"]]
-        ],
+        searchpath: str | os.PathLike[str] | t.Sequence[str | os.PathLike[str]],
         encoding: str = "utf-8",
         followlinks: bool = False,
     ) -> None:
@@ -192,7 +702,7 @@ class FileSystemLoader(BaseLoader):
         self.followlinks = followlinks
 
     def get_source(
-        self, environment: "Environment", template: str
+        self, environment: Environment, template: str
     ) -> tuple[str, str, t.Callable[[], bool]]:
         pieces = split_template_path(template)
 
@@ -302,7 +812,7 @@ class PackageLoader(BaseLoader):
     def __init__(
         self,
         package_name: str,
-        package_path: "str" = "templates",
+        package_path: str = "templates",
         encoding: str = "utf-8",
     ) -> None:
         package_path = os.path.normpath(package_path).rstrip(os.sep)
@@ -363,7 +873,7 @@ class PackageLoader(BaseLoader):
         self._template_root = template_root
 
     def get_source(
-        self, environment: "Environment", template: str
+        self, environment: Environment, template: str
     ) -> tuple[str, str, t.Callable[[], bool] | None]:
         # Use posixpath even on Windows to avoid "drive:" or UNC
         # segments breaking out of the search directory. Use normpath to
@@ -442,7 +952,7 @@ class DictLoader(BaseLoader):
         self.mapping = mapping
 
     def get_source(
-        self, environment: "Environment", template: str
+        self, environment: Environment, template: str
     ) -> tuple[str, None, t.Callable[[], bool]]:
         if template in self.mapping:
             source = self.mapping[template]
@@ -481,7 +991,7 @@ class FunctionLoader(BaseLoader):
         self.load_func = load_func
 
     def get_source(
-        self, environment: "Environment", template: str
+        self, environment: Environment, template: str
     ) -> tuple[str, str | None, t.Callable[[], bool] | None]:
         rv = self.load_func(template)
 
@@ -524,30 +1034,103 @@ class PrefixLoader(BaseLoader):
         return loader, name
 
     def get_source(
-        self, environment: "Environment", template: str
+        self,
+        environment: Environment,
+        template: str,
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
     ) -> tuple[str, str | None, t.Callable[[], bool] | None]:
-        loader, name = self.get_loader(template)
-        try:
-            return loader.get_source(environment, name)
-        except TemplateNotFound as e:
-            # re-raise the exception with the correct filename here.
-            # (the one that includes the prefix)
-            raise TemplateNotFound(template) from e
+        diag = _resolve_diagnostics(diagnostics, trace)
+        depth = _diagnostics_depth_var.get()
+
+        if diag is None:
+            loader, name = self.get_loader(template)
+            try:
+                return loader.get_source(environment, name)
+            except TemplateNotFound as e:
+                # re-raise the exception with the correct filename here.
+                # (the one that includes the prefix)
+                raise TemplateNotFound(template) from e
+
+        if diag.template is None:
+            diag.template = template
+
+        with _diagnostic_scope(diag):
+            try:
+                loader, name = self.get_loader(template)
+            except TemplateNotFound as e:
+                # The prefix could not be routed to a child loader.
+                attempt = diag.add_attempt(self, template, depth=depth)
+                diag.record_missing(attempt, e)
+                diag.record_terminal_error(e)
+                raise
+
+            # ``name`` is the logical name with the prefix removed; the
+            # child loader performs its lookup under that rewritten name.
+            attempt = diag.add_attempt(
+                loader, name, depth=depth, requested_name=template
+            )
+            try:
+                result = loader.get_source(environment, name)
+            except TemplateNotFound as e:
+                diag.record_missing(attempt, e)
+                # re-raise the exception with the correct filename here.
+                # (the one that includes the prefix)
+                error = TemplateNotFound(template)
+                diag.record_terminal_error(error)
+                raise error from e
+
+            diag.record_found(attempt, result)
+            return result
 
     @internalcode
     def load(
         self,
-        environment: "Environment",
+        environment: Environment,
         name: str,
         globals: t.MutableMapping[str, t.Any] | None = None,
-    ) -> "Template":
-        loader, local_name = self.get_loader(name)
-        try:
-            return loader.load(environment, local_name, globals)
-        except TemplateNotFound as e:
-            # re-raise the exception with the correct filename here.
-            # (the one that includes the prefix)
-            raise TemplateNotFound(name) from e
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
+    ) -> Template:
+        diag = _resolve_diagnostics(diagnostics, trace)
+        depth = _diagnostics_depth_var.get()
+
+        if diag is None:
+            loader, local_name = self.get_loader(name)
+            try:
+                return loader.load(environment, local_name, globals)
+            except TemplateNotFound as e:
+                # re-raise the exception with the correct filename here.
+                # (the one that includes the prefix)
+                raise TemplateNotFound(name) from e
+
+        if diag.template is None:
+            diag.template = name
+
+        with _diagnostic_scope(diag):
+            try:
+                loader, local_name = self.get_loader(name)
+            except TemplateNotFound as e:
+                attempt = diag.add_attempt(self, name, depth=depth)
+                diag.record_missing(attempt, e)
+                diag.record_terminal_error(e)
+                raise
+
+            attempt = diag.add_attempt(
+                loader, local_name, depth=depth, requested_name=name
+            )
+            try:
+                template = loader.load(environment, local_name, globals)
+            except TemplateNotFound as e:
+                diag.record_missing(attempt, e)
+                # re-raise the exception with the correct filename here.
+                # (the one that includes the prefix)
+                error = TemplateNotFound(name)
+                diag.record_terminal_error(error)
+                raise error from e
+
+            diag.record_found(attempt, template)
+            return template
 
     def list_templates(self) -> list[str]:
         result = []
@@ -575,28 +1158,80 @@ class ChoiceLoader(BaseLoader):
         self.loaders = loaders
 
     def get_source(
-        self, environment: "Environment", template: str
+        self,
+        environment: Environment,
+        template: str,
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
     ) -> tuple[str, str | None, t.Callable[[], bool] | None]:
-        for loader in self.loaders:
-            try:
-                return loader.get_source(environment, template)
-            except TemplateNotFound:
-                pass
-        raise TemplateNotFound(template)
+        diag = _resolve_diagnostics(diagnostics, trace)
+        depth = _diagnostics_depth_var.get()
+
+        if diag is None:
+            for loader in self.loaders:
+                try:
+                    return loader.get_source(environment, template)
+                except TemplateNotFound:
+                    pass
+            raise TemplateNotFound(template)
+
+        if diag.template is None:
+            diag.template = template
+
+        with _diagnostic_scope(diag):
+            for loader in self.loaders:
+                attempt = diag.add_attempt(loader, template, depth=depth)
+                try:
+                    result = loader.get_source(environment, template)
+                except TemplateNotFound as e:
+                    diag.record_missing(attempt, e)
+                    continue
+
+                diag.record_found(attempt, result)
+                return result
+
+            error = TemplateNotFound(template)
+            diag.record_terminal_error(error)
+            raise error
 
     @internalcode
     def load(
         self,
-        environment: "Environment",
+        environment: Environment,
         name: str,
         globals: t.MutableMapping[str, t.Any] | None = None,
-    ) -> "Template":
-        for loader in self.loaders:
-            try:
-                return loader.load(environment, name, globals)
-            except TemplateNotFound:
-                pass
-        raise TemplateNotFound(name)
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
+    ) -> Template:
+        diag = _resolve_diagnostics(diagnostics, trace)
+        depth = _diagnostics_depth_var.get()
+
+        if diag is None:
+            for loader in self.loaders:
+                try:
+                    return loader.load(environment, name, globals)
+                except TemplateNotFound:
+                    pass
+            raise TemplateNotFound(name)
+
+        if diag.template is None:
+            diag.template = name
+
+        with _diagnostic_scope(diag):
+            for loader in self.loaders:
+                attempt = diag.add_attempt(loader, name, depth=depth)
+                try:
+                    template = loader.load(environment, name, globals)
+                except TemplateNotFound as e:
+                    diag.record_missing(attempt, e)
+                    continue
+
+                diag.record_found(attempt, template)
+                return template
+
+            error = TemplateNotFound(name)
+            diag.record_terminal_error(error)
+            raise error
 
     def list_templates(self) -> list[str]:
         found = set()
@@ -623,9 +1258,7 @@ class ModuleLoader(BaseLoader):
 
     def __init__(
         self,
-        path: t.Union[
-            str, "os.PathLike[str]", t.Sequence[t.Union[str, "os.PathLike[str]"]]
-        ],
+        path: str | os.PathLike[str] | t.Sequence[str | os.PathLike[str]],
     ) -> None:
         package_name = f"_jinja2_module_templates_{id(self):x}"
 
@@ -659,27 +1292,46 @@ class ModuleLoader(BaseLoader):
     @internalcode
     def load(
         self,
-        environment: "Environment",
+        environment: Environment,
         name: str,
         globals: t.MutableMapping[str, t.Any] | None = None,
-    ) -> "Template":
-        key = self.get_template_key(name)
-        module = f"{self.package_name}.{key}"
-        mod = getattr(self.module, module, None)
-
-        if mod is None:
-            try:
-                mod = __import__(module, None, None, ["root"])
-            except ImportError as e:
-                raise TemplateNotFound(name) from e
-
-            # remove the entry from sys.modules, we only want the attribute
-            # on the module object we have stored on the loader.
-            sys.modules.pop(module, None)
-
-        if globals is None:
-            globals = {}
-
-        return environment.template_class.from_module_dict(
-            environment, mod.__dict__, globals
+        diagnostics: LoadDiagnostics | None = None,
+        trace: LoadDiagnostics | None = None,
+    ) -> Template:
+        diag = _resolve_diagnostics(diagnostics, trace)
+        record_root = diag is not None and _diagnostics_depth_var.get() == 0
+        attempt = (
+            diag.add_attempt(self, name) if record_root and diag is not None else None
         )
+
+        try:
+            key = self.get_template_key(name)
+            module = f"{self.package_name}.{key}"
+            mod = getattr(self.module, module, None)
+
+            if mod is None:
+                try:
+                    mod = __import__(module, None, None, ["root"])
+                except ImportError as e:
+                    raise TemplateNotFound(name) from e
+
+                # remove the entry from sys.modules, we only want the attribute
+                # on the module object we have stored on the loader.
+                sys.modules.pop(module, None)
+
+            if globals is None:
+                globals = {}
+
+            template = environment.template_class.from_module_dict(
+                environment, mod.__dict__, globals
+            )
+        except TemplateNotFound as e:
+            if attempt is not None and diag is not None:
+                diag.record_missing(attempt, e)
+                if diag.error is None:
+                    diag.record_terminal_error(e)
+            raise
+
+        if attempt is not None and diag is not None:
+            diag.record_found(attempt, template)
+        return template

@@ -13,6 +13,14 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add optional loading diagnostics. Pass a ``LoadDiagnostics`` recorder
+    (``diagnostics=`` or ``trace=``) to ``Environment.get_template`` /
+    ``select_template`` or to ``ChoiceLoader`` / ``PrefixLoader``
+    ``get_source`` / ``load``, or use ``diagnose_load()`` as a context
+    manager, to obtain the ordered ``LoadAttempt`` records and the final
+    source. ``PrefixLoader`` records the prefix-rewritten lookup name.
+    Loading without diagnostics is unchanged and failures keep the
+    original ``TemplateNotFound`` semantics.
 
 
 Version 3.1.6

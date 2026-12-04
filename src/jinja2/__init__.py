@@ -21,9 +21,15 @@ from .exceptions import TemplateSyntaxError as TemplateSyntaxError
 from .exceptions import UndefinedError as UndefinedError
 from .loaders import BaseLoader as BaseLoader
 from .loaders import ChoiceLoader as ChoiceLoader
+from .loaders import diagnose_load as diagnose_load
+from .loaders import Diagnostics as Diagnostics
 from .loaders import DictLoader as DictLoader
 from .loaders import FileSystemLoader as FileSystemLoader
 from .loaders import FunctionLoader as FunctionLoader
+from .loaders import LoadAttempt as LoadAttempt
+from .loaders import LoadDiagnostics as LoadDiagnostics
+from .loaders import LoaderDiagnostics as LoaderDiagnostics
+from .loaders import LoadTrace as LoadTrace
 from .loaders import ModuleLoader as ModuleLoader
 from .loaders import PackageLoader as PackageLoader
 from .loaders import PrefixLoader as PrefixLoader

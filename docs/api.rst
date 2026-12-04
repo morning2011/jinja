@@ -457,6 +457,63 @@ Here a list of the builtin loaders Jinja provides:
 .. autoclass:: jinja2.ModuleLoader
 
 
+Loading Diagnostics
+~~~~~~~~~~~~~~~~~~~
+
+When a template is loaded through a composite loader such as
+:class:`ChoiceLoader` or :class:`PrefixLoader`, it can be useful to know
+which loaders were tried, under which template names, and which one
+supplied the final source.  Pass a :class:`~jinja2.LoadDiagnostics`
+recorder to :meth:`Environment.get_template`,
+:meth:`Environment.select_template`, :meth:`ChoiceLoader.get_source`,
+:meth:`ChoiceLoader.load`, :meth:`PrefixLoader.get_source` or
+:meth:`PrefixLoader.load` via the ``diagnostics`` keyword (the ``trace``
+keyword is an alias), or use :func:`jinja2.diagnose_load` as a context
+manager::
+
+    from jinja2 import Environment, ChoiceLoader, DictLoader, LoadDiagnostics
+
+    env = Environment(loader=ChoiceLoader([
+        DictLoader({"override.html": "user"}),
+        DictLoader({"override.html": "system"}),
+    ]))
+
+    diagnostics = LoadDiagnostics()
+    try:
+        template = env.get_template("override.html", diagnostics=diagnostics)
+    except TemplateNotFound:
+        # diagnostics.attempts still contains every ordered attempt.
+        raise
+
+    for attempt in diagnostics.attempts:
+        print(attempt.index, attempt.loader_name, attempt.name,
+              attempt.found)
+    print(diagnostics.found, diagnostics.loader, diagnostics.source)
+
+The :attr:`~jinja2.LoadDiagnostics.attempts` list holds
+:class:`~jinja2.LoadAttempt` records in chronological order.  For a
+:class:`PrefixLoader`, ``attempt.name`` is the rewritten local name
+(prefix removed) that was used to look the template up in the child
+loader, while ``attempt.requested_name`` keeps the full prefixed name.
+Nested composite loaders share one report and record their levels with
+``depth``.
+
+Diagnostics are opt-in.  When no recorder is passed, loading follows the
+original code paths and returns the same results; a failed load still
+raises the same :exc:`~jinja2.exceptions.TemplateNotFound` with the same
+name, message and exception chain.
+
+.. versionadded:: 3.2
+
+.. autoclass:: jinja2.LoadDiagnostics
+    :members:
+
+.. autoclass:: jinja2.LoadAttempt
+    :members:
+
+.. autofunction:: jinja2.diagnose_load
+
+
 .. _bytecode-cache:
 
 Bytecode Cache
