@@ -103,6 +103,15 @@ class BytecodeCache:
     and override :meth:`load_bytecode` and :meth:`dump_bytecode`.  Both of
     these methods are passed a :class:`~jinja2.bccache.Bucket`.
 
+    Bytecode caches may be shared between multiple applications or
+    deployments, for example by pointing them at the same directory. Set a
+    distinct ``namespace`` for each application to keep templates that have
+    the same name and filename apart. The namespace is included when
+    generating the cache key, so entries from different namespaces never
+    overwrite or load each other. If it is not set, keys are generated
+    exactly as before, which means cache entries written without a namespace
+    remain readable.
+
     A very basic bytecode cache that saves the bytecode on the file system::
 
         from os import path
@@ -125,7 +134,18 @@ class BytecodeCache:
 
     A more advanced version of a filesystem based bytecode cache is part of
     Jinja.
+
+    .. versionchanged:: 3.2
+        Added the ``namespace`` parameter.
     """
+
+    #: An optional namespace that is mixed into the cache key. Namespaced
+    #: caches never share entries with caches that use a different namespace
+    #: or with the legacy namespace-less key space.
+    namespace: str | None = None
+
+    def __init__(self, namespace: str | None = None) -> None:
+        self.namespace = namespace
 
     def load_bytecode(self, bucket: Bucket) -> None:
         """Subclasses have to override this method to load bytecode into a
@@ -148,8 +168,27 @@ class BytecodeCache:
         """
 
     def get_cache_key(self, name: str, filename: str | None = None) -> str:
-        """Returns the unique hash key for this template name."""
-        hash = sha1(name.encode("utf-8"))
+        """Returns the unique hash key for this template name.
+
+        If the cache has a :attr:`namespace`, it is mixed into the key before
+        the template name. The namespace is represented by its own fixed-size
+        digest, so namespaces and template names can never run together and
+        produce the same key. If the cache has no namespace the key is
+        identical to previous versions, which keeps existing cache entries
+        readable.
+
+        .. versionchanged:: 3.2
+            The cache namespace is included in the key.
+        """
+        hash = sha1()
+
+        if self.namespace is not None:
+            # A fixed-length digest of the namespace, followed by "|", keeps
+            # the namespace prefix unambiguous for any namespace string.
+            hash.update(sha1(self.namespace.encode("utf-8")).hexdigest().encode())
+            hash.update(b"|")
+
+        hash.update(name.encode("utf-8"))
 
         if filename is not None:
             hash.update(f"|{filename}".encode())
@@ -184,7 +223,8 @@ class BytecodeCache:
 class FileSystemBytecodeCache(BytecodeCache):
     """A bytecode cache that stores bytecode on the filesystem.  It accepts
     two arguments: The directory where the cache items are stored and a
-    pattern string that is used to build the filename.
+    pattern string that is used to build the filename.  An optional third
+    argument namespaces the cache keys.
 
     If no directory is specified a default cache directory is selected.  On
     Windows the user's temp directory is used, on UNIX systems a directory
@@ -194,14 +234,29 @@ class FileSystemBytecodeCache(BytecodeCache):
     same directory.  The default pattern is ``'__jinja2_%s.cache'``.  ``%s``
     is replaced with the cache key.
 
+    A ``namespace`` can be given to isolate templates with the same name and
+    filename that belong to different applications or deployments sharing the
+    same directory.  It is part of the cache key, so files from different
+    namespaces do not collide.  Leaving it unset keeps the historical keys,
+    so cache files written before this option existed are still read.
+
     >>> bcc = FileSystemBytecodeCache('/tmp/jinja_cache', '%s.cache')
 
     This bytecode cache supports clearing of the cache using the clear method.
+
+    .. versionchanged:: 3.2
+        Added the ``namespace`` parameter. ``clear`` still removes all files
+        matching the pattern, so use a distinct directory or pattern per
+        namespace if they must be cleared independently.
     """
 
     def __init__(
-        self, directory: str | None = None, pattern: str = "__jinja2_%s.cache"
+        self,
+        directory: str | None = None,
+        pattern: str = "__jinja2_%s.cache",
+        namespace: str | None = None,
     ) -> None:
+        super().__init__(namespace)
         if directory is None:
             directory = self._get_default_cache_dir()
         self.directory = directory
@@ -364,9 +419,18 @@ class MemcachedBytecodeCache(BytecodeCache):
     This bytecode cache does not support clearing of used items in the cache.
     The clear method is a no-operation function.
 
+    A ``namespace`` can be given to isolate templates with the same name and
+    filename that belong to different applications or deployments sharing the
+    same memcache server.  It is part of the cache key.  Leaving it unset
+    keeps the historical keys, so entries written before this option existed
+    are still read.
+
     .. versionadded:: 2.7
        Added support for ignoring memcache errors through the
        `ignore_memcache_errors` parameter.
+
+    .. versionchanged:: 3.2
+        Added the ``namespace`` parameter.
     """
 
     def __init__(
@@ -375,7 +439,9 @@ class MemcachedBytecodeCache(BytecodeCache):
         prefix: str = "jinja2/bytecode/",
         timeout: int | None = None,
         ignore_memcache_errors: bool = True,
+        namespace: str | None = None,
     ):
+        super().__init__(namespace)
         self.client = client
         self.prefix = prefix
         self.timeout = timeout

@@ -472,8 +472,23 @@ the application.
 
 To use a bytecode cache, instantiate it and pass it to the :class:`Environment`.
 
+If several applications or deployments share one cache (for example the same
+directory or memcached server), give each one its own ``namespace``.  Cache
+keys include the namespace, so a template with the same name and filename in
+two deployments never reuses the other deployment's compiled code.  Leaving
+the namespace unset keeps the historical cache keys, so entries written by
+older versions continue to be read.
+
+.. code-block:: python
+
+    cache = FileSystemBytecodeCache("/var/tmp/jinja", namespace="app-a")
+    env_a = Environment(loader=loader_a, bytecode_cache=cache)
+
+    cache = FileSystemBytecodeCache("/var/tmp/jinja", namespace="app-b")
+    env_b = Environment(loader=loader_b, bytecode_cache=cache)
+
 .. autoclass:: jinja2.BytecodeCache
-    :members: load_bytecode, dump_bytecode, clear
+    :members: load_bytecode, dump_bytecode, clear, get_cache_key
 
 .. autoclass:: jinja2.bccache.Bucket
     :members: write_bytecode, load_bytecode, bytecode_from_string,

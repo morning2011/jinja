@@ -13,6 +13,11 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Bytecode caches accept a ``namespace`` argument. The namespace is
+    included in the cache key, so deployments sharing a bytecode cache do
+    not reuse each other's compiled code for templates with the same name
+    and filename. Without a namespace, cache keys are unchanged, so
+    existing cache entries remain readable.
 
 
 Version 3.1.6
